@@ -5,9 +5,11 @@
 //! - [`transcode`]：生成编码参数、跑子进程、上报进度
 //! - [`output`]：输出路径命名与防覆盖
 //! - [`ffmpeg_bin`]：定位可用的 ffmpeg（内嵌 / 随包 / PATH）
+//! - [`proc`]：启动子进程（Windows 上隐藏控制台窗口）
 
 pub mod app;
 pub mod ffmpeg_bin;
 pub mod output;
 pub mod probe;
+pub mod proc;
 pub mod transcode;

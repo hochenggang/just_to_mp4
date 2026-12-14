@@ -11,7 +11,7 @@ use crate::probe::{self, MediaInfo};
 use async_channel::Sender;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -132,7 +132,7 @@ pub fn run_to_part(
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(f32, f32),
 ) -> Result<(), RunError> {
-    let mut child = Command::new(ffmpeg)
+    let mut child = crate::proc::command(ffmpeg)
         .args(build_args(info, part))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

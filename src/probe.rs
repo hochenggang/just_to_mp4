@@ -9,7 +9,7 @@
 
 use regex::Regex;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 
 /// 源视频的转码相关参数。
@@ -84,7 +84,7 @@ pub fn probe(ffmpeg: &Path, src: &Path) -> Result<MediaInfo, String> {
         return Err("文件是空的，无法转码".to_string());
     }
 
-    let out = Command::new(ffmpeg)
+    let out = crate::proc::command(ffmpeg)
         .args(["-hide_banner", "-nostdin", "-i"])
         .arg(src)
         .stdin(Stdio::null())

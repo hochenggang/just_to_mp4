@@ -1,6 +1,6 @@
 [package]
 name = "just_to_mp4"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.95"
 description = "拖入视频即转码为 H.264 + AAC 的 MP4"

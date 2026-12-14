@@ -254,7 +254,7 @@ impl Render for VideoApp {
                             .text_size(px(17.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(TEXT))
-                            .child("视频转 MP4"),
+                            .child("To MP4"),
                     )
                     .child(
                         div()
@@ -415,10 +415,12 @@ impl VideoApp {
                     .child(format!("→ {}", file_name(out))),
             )
             .child(
-                div()
-                    .w_full()
-                    .py(px(6.))
-                    .child(Progress::new("progress").value(percent).w_full()),
+                div().w_full().py(px(6.)).child(
+                    Progress::new("progress")
+                        .value(percent)
+                        .color(rgb(ACCENT))
+                        .w_full(),
+                ),
             )
             .child(
                 div()
@@ -590,8 +592,11 @@ fn human_size(bytes: u64) -> String {
 fn reveal_in_folder(path: &Path) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
+        use std::os::windows::process::CommandExt;
+        // explorer 不替我们处理引号：`/select` 后面必须是一整个带引号的路径。
+        // 少了引号，含空格的路径会被截断成前半段，explorer 就只打开那个目录（通常是「文档」）。
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
             .spawn();
     }
     #[cfg(target_os = "macos")]

@@ -20,7 +20,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(420.), px(320.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("视频转 MP4".into()),
+                    title: Some("To MP4".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
