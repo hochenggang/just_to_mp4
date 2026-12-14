@@ -1,0 +1,36 @@
+[package]
+name = "just_to_mp4"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "拖入视频即转码为 H.264 + AAC 的 MP4"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "just_to_mp4"
+path = "src/lib.rs"
+
+[[bin]]
+name = "just_to_mp4"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+gpui = "0.3"
+gpui-component = "1.0"
+gpui_platform = "0.3"
+regex = "1"
+
+[features]
+# 发布构建启用：把 CI 下载好的 ffmpeg 可执行文件嵌入 exe，实现单文件自包含。
+# 本地开发不启用，直接走系统 PATH 或 JUST_TO_MP4_FFMPEG 指定的 ffmpeg。
+default = []
+embed-ffmpeg = []
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true

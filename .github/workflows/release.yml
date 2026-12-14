@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build-windows:
+    name: build windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain (rust-toolchain.toml)
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch static ffmpeg
+        shell: pwsh
+        run: ./scripts/fetch-ffmpeg.ps1
+
+      - name: Build release (ffmpeg embedded)
+        run: cargo build --release --features embed-ffmpeg
+
+      - name: Smoke test with real transcoding
+        env:
+          JUST_TO_MP4_FFMPEG: ${{ github.workspace }}\assets\bin\ffmpeg.exe
+        run: cargo test --release --features embed-ffmpeg --test smoke -- --nocapture
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag) { $tag = "dev" }
+          $stage = "dist/just_to_mp4-$tag-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/just_to_mp4.exe" "$stage/just_to_mp4.exe"
+          Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "$stage/THIRD_PARTY_NOTICES.md"
+          if (Test-Path "assets/bin/FFMPEG-LICENSE.txt") {
+            Copy-Item "assets/bin/FFMPEG-LICENSE.txt" "$stage/FFMPEG-LICENSE.txt"
+          }
+          $size = [math]::Round((Get-Item "$stage/just_to_mp4.exe").Length / 1MB, 1)
+          Write-Host "exe 大小 $size MB"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/just_to_mp4-$tag-windows-x64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: just_to_mp4-windows-x64
+          path: dist/just_to_mp4-*-windows-x64.zip
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build-windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: just_to_mp4-windows-x64
+          path: dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
