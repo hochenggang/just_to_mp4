@@ -233,12 +233,17 @@ impl Render for VideoApp {
         let footer = self.footer_text();
 
         div()
+            .id("app-root")
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(BG))
             .font_family("Microsoft YaHei UI")
             .p(px(18.))
+            // 兜底：拖到窗口任何位置（哪怕落在卡片外的边距上）都能接住。
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.accept(paths.paths().to_vec(), cx);
+            }))
             .child(
                 div()
                     .flex()
