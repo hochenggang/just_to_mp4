@@ -4,13 +4,13 @@
 
 - 双击即用，不需要安装 FFmpeg（发布版把 ffmpeg 打进了 exe）
 - 拖入即开始，没有参数面板
-- 输出命名 `{原文件名}_h264.mp4`，重名自动追加 `_1`、`_2`，不覆盖原文件
+- 输出命名 `{原文件名}_acc_h264.mp4`，重名自动追加 `_1`、`_2`，不覆盖原文件
 
 ## 给使用者
 
 1. 下载 Release 里的 `just_to_mp4-<版本>-windows-x64.zip`，解压出 `just_to_mp4.exe`。
 2. 双击打开窗口。
-3. 把视频拖进窗口，等进度条走完。
+3. 把视频拖进窗口（或点「选择视频…」挑文件），等进度条走完。
 4. 点「打开所在文件夹」查看结果。
 
 支持 mp4 / mov / mkv / avi / webm / flv / ts 等常见容器与编码（只要是 ffmpeg 能解的）。第一次启动会把内置的 ffmpeg 释放到 `%LOCALAPPDATA%\just_to_mp4\bin`，之后直接复用，所以首次启动会多花一两秒。
@@ -58,8 +58,21 @@ src/probe.rs       解析源视频参数
 src/transcode.rs   编码参数、ffmpeg 子进程、进度与取消
 src/output.rs      输出命名与防覆盖
 src/ffmpeg_bin.rs  定位 ffmpeg（环境变量 / 同目录 / 内嵌 / PATH）
+build.rs           把 icon.ico 以资源 ID 1 编进 exe（窗口/任务栏图标也取自这里）
+app.rc             资源脚本：`1 ICON "icon.ico"`
+scripts/make-icon.ps1  由 icon.png 重新生成多尺寸 icon.ico
 tests/smoke.rs     真实转码冒烟测试（CI 用 lavfi 合成样片）
 .github/workflows   ci.yml（fmt / clippy / check + test）、release.yml（tag → 三平台产物）
+```
+
+### 拖入是怎么接的
+
+gpui 会把系统拖入的文件在内部转成一次「拖拽」：`FileDropEvent::Entered` 被改写成一个 `ExternalPaths` 拖拽 + `MouseMove`，只有 `Exited`/`Ended` 才原样派发。所以窗口级 `window.on_mouse_event::<FileDropEvent>` 永远收不到 `Entered`/`Submit`，必须用元素级 API：
+
+```rust
+div().id("drop-card")
+    .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| { /* paths.paths() */ }))
+    .drag_over::<ExternalPaths>(|style, _, _, _| style.border_color(rgb(ACCENT)))
 ```
 
 ### CI

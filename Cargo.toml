@@ -1,6 +1,6 @@
 [package]
 name = "just_to_mp4"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "拖入视频即转码为 H.264 + AAC 的 MP4"
@@ -22,6 +22,10 @@ gpui = "0.3"
 gpui-component = "1.0"
 gpui_platform = "0.3"
 regex = "1"
+rfd = "0.18"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [features]
 # 发布构建启用：把 CI 下载好的 ffmpeg 可执行文件嵌入 exe，实现单文件自包含。

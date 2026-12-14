@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, FileDropEvent, IntoElement, ParentElement, Render, SharedString, Styled,
-    Window, div, px, rgb,
+    AnyElement, Context, ExternalPaths, IntoElement, ParentElement, Render, SharedString, Styled,
+    WeakEntity, Window, div, px, rgb,
 };
 use gpui_component::{button::Button, progress::Progress};
 
@@ -62,12 +62,14 @@ impl Stage {
     }
 }
 
+/// 「选择视频」对话框里列出的扩展名。
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "mov", "mkv", "avi", "webm", "flv", "ts", "m4v", "wmv", "mpg", "mpeg", "3gp", "m2ts",
+    "rmvb", "vob",
+];
+
 pub struct VideoApp {
     stage: Stage,
-    /// 拖拽经过窗口时为 true，用于高亮虚线框。
-    hover_files: bool,
-    /// `Entered` 事件里带来的路径，等到 `Submit` 才真正开始。
-    pending: Vec<PathBuf>,
     cancel: Option<Arc<AtomicBool>>,
     /// 转码中又拖入了文件时的提示。
     busy_hint: bool,
@@ -79,32 +81,9 @@ impl VideoApp {
     pub fn new(_cx: &mut Context<Self>) -> Self {
         Self {
             stage: Stage::Idle,
-            hover_files: false,
-            pending: Vec::new(),
             cancel: None,
             busy_hint: false,
             last_src: None,
-        }
-    }
-
-    fn handle_file_drop(&mut self, event: &FileDropEvent, cx: &mut Context<Self>) {
-        match event {
-            FileDropEvent::Entered { paths, .. } => {
-                self.pending = paths.paths().to_vec();
-                self.hover_files = true;
-                cx.notify();
-            }
-            FileDropEvent::Pending { .. } => {}
-            FileDropEvent::Submit { .. } => {
-                self.hover_files = false;
-                let paths = std::mem::take(&mut self.pending);
-                self.accept(paths, cx);
-            }
-            FileDropEvent::Exited | FileDropEvent::Ended => {
-                self.hover_files = false;
-                self.pending.clear();
-                cx.notify();
-            }
         }
     }
 
@@ -240,9 +219,7 @@ impl VideoApp {
     }
 
     fn border_color(&self) -> u32 {
-        if self.hover_files {
-            ACCENT
-        } else if self.stage.is_busy() {
+        if self.stage.is_busy() {
             0xc3c8d2
         } else {
             BORDER
@@ -251,15 +228,9 @@ impl VideoApp {
 }
 
 impl Render for VideoApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 文件拖拽是窗口级事件：每帧登记一次监听。
-        let weak = cx.entity().downgrade();
-        window.on_mouse_event(move |event: &FileDropEvent, _phase, _window, cx| {
-            let _ = weak.update(cx, |this, cx| this.handle_file_drop(event, cx));
-        });
-
-        let handle = cx.entity().downgrade();
-        let card = self.card(&handle);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let card = self.card(cx);
+        let footer = self.footer_text();
 
         div()
             .size_full()
@@ -293,7 +264,7 @@ impl Render for VideoApp {
                     .mt(px(10.))
                     .text_size(px(11.))
                     .text_color(rgb(MUTED))
-                    .child(self.footer_text()),
+                    .child(footer),
             )
     }
 }
@@ -310,9 +281,10 @@ impl VideoApp {
         }
     }
 
-    fn card(&self, handle: &gpui::WeakEntity<Self>) -> AnyElement {
+    fn card(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let handle = cx.entity().downgrade();
         let body: AnyElement = match &self.stage {
-            Stage::Idle => self.idle_body(),
+            Stage::Idle => self.idle_body(&handle),
             Stage::Analyzing { file } => Self::analyzing_body(file),
             Stage::Encoding {
                 file,
@@ -320,10 +292,10 @@ impl VideoApp {
                 summary,
                 percent,
                 speed,
-            } => Self::encoding_body(file, out, summary, *percent, *speed, handle),
-            Stage::Done { out, size, elapsed } => Self::done_body(out, *size, *elapsed, handle),
+            } => Self::encoding_body(file, out, summary, *percent, *speed, &handle),
+            Stage::Done { out, size, elapsed } => Self::done_body(out, *size, *elapsed, &handle),
             Stage::Failed { message } => {
-                Self::failed_body(message, handle, self.last_src.is_some())
+                Self::failed_body(message, &handle, self.last_src.is_some())
             }
         };
 
@@ -343,11 +315,19 @@ impl VideoApp {
             .border_dashed()
             .border_color(rgb(self.border_color()))
             .bg(rgb(CARD))
+            // 系统拖入的文件在 gpui 内部会变成一个 `ExternalPaths` 拖拽，
+            // 只有在元素上注册 on_drop 才收得到，窗口级 FileDropEvent 只能拿到 Exited/Ended。
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.accept(paths.paths().to_vec(), cx);
+            }))
+            .drag_over::<ExternalPaths>(|style, _paths, _window, _cx| {
+                style.border_color(rgb(ACCENT)).bg(rgb(0xf2f7ff))
+            })
             .child(body)
             .into_any_element()
     }
 
-    fn idle_body(&self) -> AnyElement {
+    fn idle_body(&self, handle: &WeakEntity<Self>) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -365,6 +345,11 @@ impl VideoApp {
                     .text_size(px(11.))
                     .text_color(rgb(MUTED))
                     .child("支持 mp4 / mov / mkv / avi / webm / flv / ts 等常见格式"),
+            )
+            .child(
+                div()
+                    .mt(px(6.))
+                    .child(pick_button("pick-video", "选择视频…", handle)),
             )
             .into_any_element()
     }
@@ -521,7 +506,6 @@ impl VideoApp {
         can_retry: bool,
     ) -> AnyElement {
         let weak_retry = handle.clone();
-        let weak_reset = handle.clone();
         div()
             .flex()
             .flex_col()
@@ -556,16 +540,30 @@ impl VideoApp {
                                 }),
                         )
                     })
-                    .child(
-                        Button::new("back")
-                            .label("重新拖入")
-                            .on_click(move |_, _, cx| {
-                                let _ = weak_reset.update(cx, |this, cx| this.reset(cx));
-                            }),
-                    ),
+                    .child(pick_button("pick-video-failed", "选择视频…", handle)),
             )
             .into_any_element()
     }
+}
+
+/// 「选择视频」按钮：走系统文件对话框，作为拖入失效时的兜底入口。
+fn pick_button(id: &'static str, label: &'static str, handle: &WeakEntity<VideoApp>) -> Button {
+    let weak = handle.clone();
+    Button::new(id).label(label).on_click(move |_, window, cx| {
+        // 对话框在 rfd 自己的线程上 show，UI 线程不阻塞。
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title("选择要转换的视频")
+            .add_filter("视频文件", VIDEO_EXTS)
+            .set_parent(&*window);
+        let weak = weak.clone();
+        cx.spawn(async move |cx| {
+            if let Some(file) = dialog.pick_file().await {
+                let path = file.path().to_path_buf();
+                let _ = weak.update(cx, |this, cx| this.accept(vec![path], cx));
+            }
+        })
+        .detach();
+    })
 }
 
 fn file_name(path: &Path) -> SharedString {

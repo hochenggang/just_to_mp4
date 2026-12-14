@@ -66,7 +66,7 @@ fn converts_to_h264_aac_mp4_with_same_resolution() {
     assert_eq!((source.width, source.height), (640, 480));
 
     let out = output::plan_output(&src);
-    assert_eq!(out.file_name().unwrap(), "sample_h264.mp4");
+    assert_eq!(out.file_name().unwrap(), "sample_acc_h264.mp4");
     let part = output::part_path(&out);
 
     let mut ticks = 0usize;
