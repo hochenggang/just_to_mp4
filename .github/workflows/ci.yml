@@ -50,4 +50,6 @@ jobs:
       - name: unit + smoke tests
         env:
           JUST_TO_MP4_FFMPEG: ${{ github.workspace }}\assets\bin\ffmpeg.exe
-        run: cargo test --all-targets
+        run: |
+          cargo test --all-targets
+          cargo test --doc

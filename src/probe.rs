@@ -1,7 +1,7 @@
 //! 解析源视频信息。
 //!
 //! 只依赖 `ffmpeg -i` 的 stderr 输出，不额外内嵌 ffprobe：
-//! ```
+//! ```text
 //! Duration: 00:00:12.35, start: 0.000000, bitrate: 4321 kb/s
 //!   Stream #0:0: Video: h264 (High), yuv420p, 1920x1080, 5678 kb/s, 30 fps
 //!   Stream #0:1: Audio: aac, 44100 Hz, stereo, fltp, 192 kb/s
