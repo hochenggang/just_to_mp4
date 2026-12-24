@@ -1,32 +1,27 @@
-//! 界面与状态机。
+//! 界面与状态机（CPUI 立即模式版）。
 //!
 //! 状态流转：空闲 → 分析中 → 转码中 → 完成 / 失败。
-//! 转码在后台线程执行，UI 线程只消费事件，不阻塞。
+//! 转码在后台线程执行，事件经 `mpsc` 通道送回 UI 线程；后台线程每发一个事件就
+//! `Waker::wake()` 一次，CPUI 随即重绘并按最新状态重建界面。
+//! 拖入文件由 CPUI 内置的 `Ui::dropped_files()` 上报（`files_hovering()` 用于高亮），
+//! 「选择视频…」走 `Ui::show_file_dialog`，都不阻塞 UI 线程。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use gpui::prelude::*;
-use gpui::{
-    AnyElement, Context, ExternalPaths, IntoElement, ParentElement, Render, SharedString, Styled,
-    WeakEntity, Window, div, px, rgb,
-};
-use gpui_component::{button::Button, progress::Progress};
+use cpui::{Align, App, Color, FileDialog, Style, Ui, Waker};
 
 use crate::ffmpeg_bin;
 use crate::transcode::{self, JobEvent};
 
-const BG: u32 = 0xf6f7f9;
-const CARD: u32 = 0xffffff;
-const TEXT: u32 = 0x1f2329;
-const MUTED: u32 = 0x6b7280;
-const BORDER: u32 = 0xd9dce3;
-const ACCENT: u32 = 0x2563eb;
+/// 主题蓝：窗口强调色与进度条颜色。
+pub const ACCENT: u32 = 0x2563eb;
 const SUCCESS: u32 = 0x16a34a;
-const DANGER: u32 = 0xd14343;
+/// 「选择视频」对话框在 CPUI 里的键。
+const DIALOG_KEY: &str = "pick-video";
 
-#[derive(Clone)]
 enum Stage {
     Idle,
     Analyzing {
@@ -35,7 +30,7 @@ enum Stage {
     Encoding {
         file: PathBuf,
         out: PathBuf,
-        summary: SharedString,
+        summary: String,
         percent: f32,
         speed: f32,
     },
@@ -45,21 +40,24 @@ enum Stage {
         elapsed: f64,
     },
     Failed {
-        message: SharedString,
+        message: String,
     },
 }
 
 impl Stage {
-    fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Stage::Idle | Stage::Done { .. } | Stage::Failed { .. }
-        )
-    }
-
     fn is_busy(&self) -> bool {
         matches!(self, Stage::Analyzing { .. } | Stage::Encoding { .. })
     }
+}
+
+/// 界面交互产生的动作，等界面构建完、借用结束后再统一执行。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    None,
+    Cancel,
+    Reset,
+    Retry,
+    Pick,
 }
 
 /// 「选择视频」对话框里列出的扩展名。
@@ -75,86 +73,93 @@ pub struct VideoApp {
     busy_hint: bool,
     /// 最近一次任务的源文件，用于「重试」。
     last_src: Option<PathBuf>,
+    /// 当前后台任务的事件接收端；空闲时为 `None`。
+    rx: Option<Receiver<JobEvent>>,
+}
+
+impl Default for VideoApp {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl VideoApp {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
+    pub fn new() -> Self {
         Self {
             stage: Stage::Idle,
             cancel: None,
             busy_hint: false,
             last_src: None,
+            rx: None,
         }
     }
 
-    fn accept(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if paths.is_empty() {
+    /// 把通道里排队的事件全部应用到状态上。
+    fn pump(&mut self) {
+        let Some(rx) = self.rx.take() else {
             return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(event) => self.apply(event),
+                Err(TryRecvError::Empty) => {
+                    self.rx = Some(rx);
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => break,
+            }
         }
+    }
+
+    fn accept(&mut self, paths: Vec<PathBuf>, waker: Waker) {
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
         if self.stage.is_busy() {
             self.busy_hint = true;
-            cx.notify();
             return;
         }
         self.busy_hint = false;
-        let path = paths[0].clone();
         if path.is_dir() {
             self.stage = Stage::Failed {
                 message: "这是个文件夹，请拖入视频文件".into(),
             };
-            cx.notify();
             return;
         }
-        self.start(path, cx);
+        self.start(path, waker);
     }
 
-    fn start(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn start(&mut self, path: PathBuf, waker: Waker) {
         let ffmpeg = match ffmpeg_bin::resolve() {
             Ok(ffmpeg) => ffmpeg,
             Err(message) => {
-                self.stage = Stage::Failed {
-                    message: message.into(),
-                };
+                self.stage = Stage::Failed { message };
                 self.last_src = Some(path);
-                cx.notify();
                 return;
             }
         };
 
-        let (tx, rx) = async_channel::unbounded();
-        self.cancel = Some(transcode::spawn_job(ffmpeg, path.clone(), tx));
+        let (tx, rx) = channel::<JobEvent>();
+        let cancel = transcode::spawn_job(ffmpeg, path.clone(), move |event| {
+            if tx.send(event).is_ok() {
+                waker.wake();
+            }
+        });
+        self.cancel = Some(cancel);
         self.last_src = Some(path.clone());
         self.stage = Stage::Analyzing { file: path };
+        self.rx = Some(rx);
         self.busy_hint = false;
-        self.listen_job(rx, cx);
-        cx.notify();
     }
 
-    fn listen_job(&self, rx: async_channel::Receiver<JobEvent>, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            while let Ok(event) = rx.recv().await {
-                let terminal = this
-                    .update(cx, |view, cx| {
-                        view.apply(event, cx);
-                        view.stage.is_terminal()
-                    })
-                    .unwrap_or(true);
-                if terminal {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn apply(&mut self, event: JobEvent, cx: &mut Context<Self>) {
+    fn apply(&mut self, event: JobEvent) {
         match event {
             JobEvent::Analyzing => {}
             JobEvent::Started { info, out } => {
                 self.stage = Stage::Encoding {
                     file: info.path.clone(),
                     out,
-                    summary: info.summary().into(),
+                    summary: info.summary(),
                     percent: 0.0,
                     speed: 0.0,
                 };
@@ -189,395 +194,208 @@ impl VideoApp {
                 self.cancel = None;
             }
             JobEvent::Failed { message } => {
-                self.stage = Stage::Failed {
-                    message: message.into(),
-                };
+                self.stage = Stage::Failed { message };
                 self.cancel = None;
             }
         }
-        cx.notify();
     }
 
-    fn request_cancel(&mut self, cx: &mut Context<Self>) {
+    fn request_cancel(&mut self) {
         if let Some(token) = &self.cancel {
             token.store(true, Ordering::SeqCst);
         }
-        cx.notify();
     }
 
-    fn reset(&mut self, cx: &mut Context<Self>) {
+    fn reset(&mut self) {
         self.stage = Stage::Idle;
         self.busy_hint = false;
         self.cancel = None;
-        cx.notify();
+        self.rx = None;
     }
 
-    fn retry(&mut self, cx: &mut Context<Self>) {
+    fn retry(&mut self, waker: Waker) {
         if let Some(src) = self.last_src.clone() {
-            self.start(src, cx);
+            self.start(src, waker);
         }
     }
 
-    fn border_color(&self) -> u32 {
-        if self.stage.is_busy() {
-            0xc3c8d2
+    fn footer_text(&self) -> &'static str {
+        if self.busy_hint {
+            "当前任务进行中，请等待完成或先取消"
+        } else if matches!(self.stage, Stage::Encoding { .. }) {
+            "转码中可以继续使用电脑，关闭窗口会中断任务"
         } else {
-            BORDER
+            "输出文件保存在源视频所在的文件夹"
         }
     }
 }
 
-impl Render for VideoApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let card = self.card(cx);
+impl App for VideoApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.pump();
+
+        // 「选择视频…」对话框关闭的那一帧返回一次结果。
+        if let Some(pick) = ui
+            .file_dialog_result(DIALOG_KEY)
+            .and_then(|p| p.first().cloned())
+        {
+            let waker = ui.waker();
+            self.accept(vec![pick], waker);
+        }
+        // 拖到窗口任意位置的文件都从这里拿到。
+        let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
+        if !dropped.is_empty() {
+            let waker = ui.waker();
+            self.accept(dropped, waker);
+        }
+        let hovering = ui.files_hovering();
+
+        let theme = ui.theme();
+        let success = Color::hex(SUCCESS);
+        let busy = self.stage.is_busy();
+        let mut action = Action::None;
         let footer = self.footer_text();
 
-        div()
-            .id("app-root")
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(BG))
-            .font_family("Microsoft YaHei UI")
-            .p(px(18.))
-            // 兜底：拖到窗口任何位置（哪怕落在卡片外的边距上）都能接住。
-            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                this.accept(paths.paths().to_vec(), cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(17.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
-                            .child("To MP4"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(MUTED))
-                            .child("拖入视频，自动转为 H.264 + AAC 的 MP4"),
-                    ),
-            )
-            .child(card)
-            .child(
-                div()
-                    .mt(px(10.))
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .child(footer),
-            )
-    }
-}
+        ui.column().fill().p(18).gap(10).children(|ui| {
+            ui.column().gap(2).children(|ui| {
+                ui.text("To MP4").text_size(17).font_semibold();
+                ui.text("拖入视频，自动转为 H.264 + AAC 的 MP4")
+                    .text_sm()
+                    .muted();
+            });
 
-impl VideoApp {
-    fn footer_text(&self) -> SharedString {
-        if self.busy_hint {
-            "当前任务进行中，请等待完成或先取消".into()
-        } else {
-            match &self.stage {
-                Stage::Encoding { .. } => "转码中可以继续使用电脑，关闭窗口会中断任务".into(),
-                _ => "输出文件保存在源视频所在的文件夹".into(),
+            let card_bg = if hovering {
+                theme.background.mix(theme.accent, 0.08)
+            } else {
+                theme.surface
+            };
+            let card_border = if hovering {
+                theme.accent
+            } else if busy {
+                theme.border_strong
+            } else {
+                theme.border
+            };
+            let card = Style::column()
+                .w_fill()
+                .h_fill()
+                .items_center()
+                .justify_center()
+                .gap(8)
+                .p(16)
+                .rounded(theme.radius_lg)
+                .bg(card_bg)
+                .border(2, card_border)
+                .border_dashed();
+
+            ui.container(card).children(|ui| match &mut self.stage {
+                Stage::Idle => {
+                    ui.text("↓").text_size(30).text_color(theme.accent);
+                    ui.text("把视频拖到这里").text_size(14);
+                    ui.text("支持 mp4 / mov / mkv / avi / webm / flv / ts 等常见格式")
+                        .text_sm()
+                        .muted();
+                    if ui.button("选择视频…").primary().mt(6).clicked() {
+                        action = Action::Pick;
+                    }
+                }
+                Stage::Analyzing { file } => {
+                    ui.spinner();
+                    ui.text("正在分析视频…").text_size(14);
+                    ui.text(file_name(file)).text_sm().muted().truncate();
+                }
+                Stage::Encoding {
+                    file,
+                    out,
+                    summary,
+                    percent,
+                    speed,
+                } => {
+                    let percent = percent.clamp(0.0, 100.0);
+                    ui.text(file_name(file)).text_size(13).truncate();
+                    ui.text(summary.as_str()).text_sm().muted().truncate();
+                    ui.text(format!("→ {}", file_name(out)))
+                        .text_sm()
+                        .muted()
+                        .truncate();
+                    ui.column().w_fill().px(8).py(6).children(|ui| {
+                        ui.progress(Some(f64::from(percent) / 100.0));
+                    });
+                    ui.row().items_baseline().gap(10).children(|ui| {
+                        ui.text(format!("{percent:.0}%"))
+                            .text_size(22)
+                            .font_semibold()
+                            .text_color(theme.accent);
+                        if *speed > 0.0 {
+                            ui.text(format!("{speed:.2}x")).text_sm().muted();
+                        }
+                    });
+                    if ui.button("取消").clicked() {
+                        action = Action::Cancel;
+                    }
+                }
+                Stage::Done { out, size, elapsed } => {
+                    ui.text("完成")
+                        .text_size(15)
+                        .font_semibold()
+                        .text_color(success);
+                    ui.text(file_name(out)).text_sm().truncate();
+                    ui.text(format!("{} · 用时 {elapsed:.1}s", human_size(*size)))
+                        .text_sm()
+                        .muted();
+                    ui.row().gap(8).children(|ui| {
+                        if ui.button("打开所在文件夹").primary().clicked() {
+                            reveal_in_folder(out.as_path());
+                        }
+                        if ui.button("再转一个").clicked() {
+                            action = Action::Reset;
+                        }
+                    });
+                }
+                Stage::Failed { message } => {
+                    ui.text("转码失败")
+                        .text_size(15)
+                        .font_semibold()
+                        .text_color(theme.danger);
+                    ui.text(message.as_str())
+                        .text_sm()
+                        .w_fill()
+                        .text_align(Align::Center);
+                    ui.row().gap(8).children(|ui| {
+                        if self.last_src.is_some() && ui.button("重试").clicked() {
+                            action = Action::Retry;
+                        }
+                        if ui.button("选择视频…").primary().clicked() {
+                            action = Action::Pick;
+                        }
+                    });
+                }
+            });
+
+            ui.text(footer).text_size(11).muted();
+        });
+
+        match action {
+            Action::Cancel => self.request_cancel(),
+            Action::Reset => self.reset(),
+            Action::Retry => self.retry(ui.waker()),
+            Action::Pick => {
+                ui.show_file_dialog(
+                    DIALOG_KEY,
+                    FileDialog::open_file()
+                        .title("选择要转换的视频")
+                        .filter("视频文件", VIDEO_EXTS),
+                );
             }
+            Action::None => {}
         }
     }
-
-    fn card(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let handle = cx.entity().downgrade();
-        let body: AnyElement = match &self.stage {
-            Stage::Idle => self.idle_body(&handle),
-            Stage::Analyzing { file } => Self::analyzing_body(file),
-            Stage::Encoding {
-                file,
-                out,
-                summary,
-                percent,
-                speed,
-            } => Self::encoding_body(file, out, summary, *percent, *speed, &handle),
-            Stage::Done { out, size, elapsed } => Self::done_body(out, *size, *elapsed, &handle),
-            Stage::Failed { message } => {
-                Self::failed_body(message, &handle, self.last_src.is_some())
-            }
-        };
-
-        div()
-            .id("drop-card")
-            .mt(px(14.))
-            .flex_1()
-            .w_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(10.))
-            .p(px(16.))
-            .rounded_lg()
-            .border_2()
-            .border_dashed()
-            .border_color(rgb(self.border_color()))
-            .bg(rgb(CARD))
-            // 系统拖入的文件在 gpui 内部会变成一个 `ExternalPaths` 拖拽，
-            // 只有在元素上注册 on_drop 才收得到，窗口级 FileDropEvent 只能拿到 Exited/Ended。
-            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                this.accept(paths.paths().to_vec(), cx);
-            }))
-            .drag_over::<ExternalPaths>(|style, _paths, _window, _cx| {
-                style.border_color(rgb(ACCENT)).bg(rgb(0xf2f7ff))
-            })
-            .child(body)
-            .into_any_element()
-    }
-
-    fn idle_body(&self, handle: &WeakEntity<Self>) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(6.))
-            .child(div().text_size(px(28.)).text_color(rgb(ACCENT)).child("↓"))
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(rgb(TEXT))
-                    .child("把视频拖到这里"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .child("支持 mp4 / mov / mkv / avi / webm / flv / ts 等常见格式"),
-            )
-            .child(
-                div()
-                    .mt(px(6.))
-                    .child(pick_button("pick-video", "选择视频…", handle)),
-            )
-            .into_any_element()
-    }
-
-    fn analyzing_body(file: &Path) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(6.))
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(rgb(TEXT))
-                    .child("正在分析视频…"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .child(file_name(file)),
-            )
-            .into_any_element()
-    }
-
-    fn encoding_body(
-        file: &Path,
-        out: &Path,
-        summary: &SharedString,
-        percent: f32,
-        speed: f32,
-        handle: &gpui::WeakEntity<Self>,
-    ) -> AnyElement {
-        let percent = percent.clamp(0.0, 100.0);
-        let weak = handle.clone();
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(8.))
-            .w_full()
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(TEXT))
-                    .child(file_name(file)),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .child(summary.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .child(format!("→ {}", file_name(out))),
-            )
-            .child(
-                div().w_full().py(px(6.)).child(
-                    Progress::new("progress")
-                        .value(percent)
-                        .color(rgb(ACCENT))
-                        .w_full(),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(ACCENT))
-                            .child(format!("{percent:.0}%")),
-                    )
-                    .when(speed > 0.0, |this| {
-                        this.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(format!("{speed:.2}x")),
-                        )
-                    }),
-            )
-            .child(
-                Button::new("cancel")
-                    .label("取消")
-                    .on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| this.request_cancel(cx));
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn done_body(
-        out: &Path,
-        size: u64,
-        elapsed: f64,
-        handle: &gpui::WeakEntity<Self>,
-    ) -> AnyElement {
-        let weak_reset = handle.clone();
-        let path = out.to_path_buf();
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(8.))
-            .w_full()
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(SUCCESS))
-                    .child("完成"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(TEXT))
-                    .child(file_name(out)),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .child(format!("{} · 用时 {elapsed:.1}s", human_size(size))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(Button::new("open").label("打开所在文件夹").on_click(
-                        move |_, _, _cx| {
-                            reveal_in_folder(&path);
-                        },
-                    ))
-                    .child(
-                        Button::new("again")
-                            .label("再转一个")
-                            .on_click(move |_, _, cx| {
-                                let _ = weak_reset.update(cx, |this, cx| this.reset(cx));
-                            }),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn failed_body(
-        message: &SharedString,
-        handle: &gpui::WeakEntity<Self>,
-        can_retry: bool,
-    ) -> AnyElement {
-        let weak_retry = handle.clone();
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(8.))
-            .w_full()
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(DANGER))
-                    .child("转码失败"),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(11.))
-                    .text_color(rgb(TEXT))
-                    .child(message.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .when(can_retry, |this| {
-                        this.child(
-                            Button::new("retry")
-                                .label("重试")
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_retry.update(cx, |this, cx| this.retry(cx));
-                                }),
-                        )
-                    })
-                    .child(pick_button("pick-video-failed", "选择视频…", handle)),
-            )
-            .into_any_element()
-    }
 }
 
-/// 「选择视频」按钮：走系统文件对话框，作为拖入失效时的兜底入口。
-fn pick_button(id: &'static str, label: &'static str, handle: &WeakEntity<VideoApp>) -> Button {
-    let weak = handle.clone();
-    Button::new(id).label(label).on_click(move |_, window, cx| {
-        // 对话框在 rfd 自己的线程上 show，UI 线程不阻塞。
-        let dialog = rfd::AsyncFileDialog::new()
-            .set_title("选择要转换的视频")
-            .add_filter("视频文件", VIDEO_EXTS)
-            .set_parent(&*window);
-        let weak = weak.clone();
-        cx.spawn(async move |cx| {
-            if let Some(file) = dialog.pick_file().await {
-                let path = file.path().to_path_buf();
-                let _ = weak.update(cx, |this, cx| this.accept(vec![path], cx));
-            }
-        })
-        .detach();
-    })
-}
-
-fn file_name(path: &Path) -> SharedString {
+fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string_lossy().to_string())
-        .into()
 }
 
 fn human_size(bytes: u64) -> String {

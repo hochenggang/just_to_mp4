@@ -1,34 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use gpui::prelude::*;
-use gpui::{App, Bounds, Context, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use just_to_mp4::app::VideoApp;
+use cpui::{Bitmap, Color, Locale, Options, Theme};
+use just_to_mp4::app::{ACCENT, VideoApp};
 
-fn main() {
-    gpui_platform::application().run(|cx: &mut App| {
-        gpui_component::init(cx);
+fn main() -> Result<(), cpui::Error> {
+    // 主题蓝：进度条、主按钮、高亮边框都取自主题的强调色。
+    let theme = Theme::light().with_accent(Color::hex(ACCENT));
+    let mut options = Options::new("To MP4")
+        .size(460, 340)
+        .min_size(420, 320)
+        .centered()
+        .theme(theme)
+        .locale(Locale::zh_cn());
 
-        // 界面是中文的，显式指定一个带中文字形的系统字体，避免回退到缺字的字体。
-        #[cfg(target_os = "windows")]
-        {
-            gpui_component::Theme::global_mut(cx).font_family = "Microsoft YaHei UI".into();
-        }
+    // 标题栏与任务栏图标；exe 文件图标仍由 app.rc / icon.ico 提供。
+    if let Ok(icon) = Bitmap::from_png(include_bytes!("../icon.png")) {
+        options = options.icon(icon);
+    }
 
-        let bounds = Bounds::centered(None, size(px(460.), px(340.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(420.), px(320.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("To MP4".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            |_window, cx| cx.new(|cx: &mut Context<VideoApp>| VideoApp::new(cx)),
-        )
-        .detach_and_log_err(cx);
-
-        cx.activate(true);
-    });
+    cpui::run(options, VideoApp::new())
 }

@@ -8,7 +8,6 @@
 
 use crate::output;
 use crate::probe::{self, MediaInfo};
-use async_channel::Sender;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -221,34 +220,39 @@ pub fn run_to_part(
 }
 
 /// 在后台线程跑完整任务：探测 → 转码 → 改名。返回取消令牌。
-pub fn spawn_job(ffmpeg: PathBuf, src: PathBuf, tx: Sender<JobEvent>) -> Arc<AtomicBool> {
+///
+/// 进度事件通过 `on_event` 回调在后台线程上同步送达（回调里只做发消息 + 唤醒界面之类的小事）。
+pub fn spawn_job(
+    ffmpeg: PathBuf,
+    src: PathBuf,
+    on_event: impl Fn(JobEvent) + Send + 'static,
+) -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     let token = cancel.clone();
 
     thread::spawn(move || {
-        let _ = tx.send_blocking(JobEvent::Analyzing);
+        on_event(JobEvent::Analyzing);
 
         let info = match probe::probe(&ffmpeg, &src) {
             Ok(info) => info,
             Err(message) => {
-                let _ = tx.send_blocking(JobEvent::Failed { message });
+                on_event(JobEvent::Failed { message });
                 return;
             }
         };
         if cancel.load(Ordering::SeqCst) {
-            let _ = tx.send_blocking(JobEvent::Cancelled);
+            on_event(JobEvent::Cancelled);
             return;
         }
 
         let out = output::plan_output(&src);
         let part = output::part_path(&out);
-        let _ = tx.send_blocking(JobEvent::Started {
+        on_event(JobEvent::Started {
             info: info.clone(),
             out: out.clone(),
         });
 
         let started = Instant::now();
-        let progress_tx = tx.clone();
         let mut last_sent = -1.0f32;
         let result = run_to_part(&ffmpeg, &info, &part, &cancel, |percent, speed| {
             if percent < 0.0 {
@@ -256,7 +260,7 @@ pub fn spawn_job(ffmpeg: PathBuf, src: PathBuf, tx: Sender<JobEvent>) -> Arc<Ato
             }
             if (percent - last_sent).abs() >= 0.5 || percent >= 99.0 {
                 last_sent = percent;
-                let _ = progress_tx.send_blocking(JobEvent::Progress { percent, speed });
+                on_event(JobEvent::Progress { percent, speed });
             }
         });
 
@@ -264,25 +268,25 @@ pub fn spawn_job(ffmpeg: PathBuf, src: PathBuf, tx: Sender<JobEvent>) -> Arc<Ato
             Ok(()) => {
                 if cancel.load(Ordering::SeqCst) {
                     let _ = std::fs::remove_file(&part);
-                    let _ = tx.send_blocking(JobEvent::Cancelled);
+                    on_event(JobEvent::Cancelled);
                     return;
                 }
                 let size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
                 if size == 0 {
                     let _ = std::fs::remove_file(&part);
-                    let _ = tx.send_blocking(JobEvent::Failed {
+                    on_event(JobEvent::Failed {
                         message: "转码结束但输出文件为空，可能是源文件损坏".to_string(),
                     });
                     return;
                 }
                 if let Err(e) = std::fs::rename(&part, &out) {
                     let _ = std::fs::remove_file(&part);
-                    let _ = tx.send_blocking(JobEvent::Failed {
+                    on_event(JobEvent::Failed {
                         message: format!("无法写入输出文件：{e}"),
                     });
                     return;
                 }
-                let _ = tx.send_blocking(JobEvent::Done {
+                on_event(JobEvent::Done {
                     out,
                     size,
                     elapsed_secs: started.elapsed().as_secs_f64(),
@@ -290,11 +294,11 @@ pub fn spawn_job(ffmpeg: PathBuf, src: PathBuf, tx: Sender<JobEvent>) -> Arc<Ato
             }
             Err(RunError::Cancelled) => {
                 let _ = std::fs::remove_file(&part);
-                let _ = tx.send_blocking(JobEvent::Cancelled);
+                on_event(JobEvent::Cancelled);
             }
             Err(RunError::Message(message)) => {
                 let _ = std::fs::remove_file(&part);
-                let _ = tx.send_blocking(JobEvent::Failed { message });
+                on_event(JobEvent::Failed { message });
             }
         }
     });

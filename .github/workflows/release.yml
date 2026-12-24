@@ -13,8 +13,39 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # 交叉编译精简版 ffmpeg.exe（~14 MB，BtbN 全量版 ~170 MB）。
+  # 只编一次，结果按构建脚本内容做缓存，后续 release 直接命中。
+  ffmpeg-min:
+    name: build minimal ffmpeg
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 nasm pkg-config meson ninja-build
+
+      - name: Restore cached ffmpeg.exe
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: assets/bin
+          key: ffmpeg-min-${{ hashFiles('scripts/build-ffmpeg-win.sh') }}
+
+      - name: Build ffmpeg.exe
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-ffmpeg-win.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-min
+          path: assets/bin
+          if-no-files-found: error
+
   build-windows:
     name: build windows
+    needs: ffmpeg-min
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,17 +55,31 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Fetch static ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-min
+          path: assets/bin
+
+      - name: Verify ffmpeg build
         shell: pwsh
-        run: ./scripts/fetch-ffmpeg.ps1
+        run: |
+          $exe = "assets\bin\ffmpeg.exe"
+          $size = [math]::Round((Get-Item $exe).Length / 1MB, 1)
+          Write-Host "ffmpeg.exe 大小 $size MB"
+          & $exe -hide_banner -version | Select-Object -First 1
+          $enc = & $exe -hide_banner -encoders 2>&1 | Out-String
+          if (-not ($enc -match "libx264")) { throw "ffmpeg 不含 libx264" }
+          if (-not ($enc -match "\baac\b")) { throw "ffmpeg 不含 aac 编码器" }
+          $fmt = & $exe -hide_banner -muxers 2>&1 | Out-String
+          if (-not ($fmt -match "\bmp4\b")) { throw "ffmpeg 不含 mp4 封装" }
 
       - name: Build release (ffmpeg embedded)
         run: cargo build --release --features embed-ffmpeg
 
-      - name: Smoke test with real transcoding
+      - name: Unit + smoke test with real transcoding
         env:
           JUST_TO_MP4_FFMPEG: ${{ github.workspace }}\assets\bin\ffmpeg.exe
-        run: cargo test --release --features embed-ffmpeg --test smoke -- --nocapture
+        run: cargo test --release --features embed-ffmpeg -- --nocapture
 
       - name: Package
         shell: pwsh
@@ -46,12 +91,15 @@ jobs:
           Copy-Item "target/release/just_to_mp4.exe" "$stage/just_to_mp4.exe"
           Copy-Item "README.md" "$stage/README.md"
           Copy-Item "THIRD_PARTY_NOTICES.md" "$stage/THIRD_PARTY_NOTICES.md"
-          if (Test-Path "assets/bin/FFMPEG-LICENSE.txt") {
-            Copy-Item "assets/bin/FFMPEG-LICENSE.txt" "$stage/FFMPEG-LICENSE.txt"
+          foreach ($lic in "FFMPEG-LICENSE.txt", "X264-LICENSE.txt", "DAV1D-LICENSE.txt") {
+            if (Test-Path "assets/bin/$lic") { Copy-Item "assets/bin/$lic" "$stage/$lic" }
           }
           $size = [math]::Round((Get-Item "$stage/just_to_mp4.exe").Length / 1MB, 1)
           Write-Host "exe 大小 $size MB"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/just_to_mp4-$tag-windows-x64.zip" -Force
+          $zsize = [math]::Round((Get-Item "dist/just_to_mp4-$tag-windows-x64.zip").Length / 1MB, 1)
+          Write-Host "zip 大小 $zsize MB"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "exe: $size MB, zip: $zsize MB"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -61,6 +109,7 @@ jobs:
 
   publish:
     name: publish release
+    if: startsWith(github.ref, 'refs/tags/')
     needs: build-windows
     runs-on: ubuntu-latest
     steps:
