@@ -36,16 +36,18 @@
 | 组成 | GPUI 版（v0.2.x / `gpui-full` 分支） | CPUI 版（`cpui-decode-only` 分支） |
 | --- | --- | --- |
 | UI 框架 | gpui + gpui-component + rfd（带 GPU / DirectX 依赖） | cpui（纯 CPU 渲染，自带拖放与文件对话框） |
-| 内嵌 ffmpeg.exe | BtbN 通用构建 ~170 MB（全编码器 / 全滤镜 / 网络 / ffprobe） | 自编精简版 **~14 MB** |
-| 发布 exe | 179.6 MB | 约 20 MB 出头 |
-| 发布 zip | 72.1 MB | 约 8–10 MB |
+| 内嵌 ffmpeg.exe | BtbN 通用构建 ~170 MB（全编码器 / 全滤镜 / 网络 / ffprobe） | 自编精简版 **15.3 MB**（15,998,976 字节） |
+| 发布 exe | 179.6 MB | **21.4 MB**（22,478,848 字节） |
+| 发布 zip | 72.1 MB | **9.5 MB**（9,979,751 字节） |
+
+> 数据来自 `v0.3.0-cpui.1` 预发布产物（GitHub Actions `windows-latest` 构建）。
 
 精简版 ffmpeg 的构建思路（`scripts/build-ffmpeg-win.sh`，在 ubuntu-latest 上交叉编译为 `x86_64-w64-mingw32`）：
 
 - **解码端全保留**：所有内置解复用器 / 解码器 / 解析器 / 比特流过滤器（494 个解码器、360 个解复用器），AV1 软件解码用 `libdav1d`（FFmpeg 自带的 av1 解码器只支持硬件加速），所以格式兼容性不受影响
 - **编码器只留 `libx264` + 原生 `aac`**，**封装只留 `mp4`**
 - **滤镜只留转码链路必需的**：`buffer` / `buffersink` / `abuffer` / `abuffersink` / `format` / `aformat` / `scale`（奇数分辨率补边）/ `aresample`
-- 关掉网络、硬件加速、avdevice、ffplay、ffprobe、文档，用 `--enable-small` 按体积优化，`strip` 后约 14 MB
+- 关掉网络、硬件加速、avdevice、ffplay、ffprobe、文档，用 `--enable-small` 按体积优化，`strip` 后约 15.3 MB（含 libdav1d）
 - release 工作流里由 `ffmpeg-min` 任务负责构建，按脚本内容做缓存；构建后先把 ffmpeg.exe 跑一遍自检（含 libx264 / aac / mp4），再跑真实转码冒烟测试，最后才打包
 
 ## 给开发者
