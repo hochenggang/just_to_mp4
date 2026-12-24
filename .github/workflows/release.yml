@@ -77,9 +77,20 @@ jobs:
         run: cargo build --release --features embed-ffmpeg
 
       - name: Unit + smoke test with real transcoding
+        shell: pwsh
         env:
           JUST_TO_MP4_FFMPEG: ${{ github.workspace }}\assets\bin\ffmpeg.exe
-        run: cargo test --release --features embed-ffmpeg -- --nocapture
+        run: |
+          cargo test --release --features embed-ffmpeg -- --nocapture 2>&1 | Tee-Object -FilePath test-output.log | ForEach-Object { "$_" }
+          if ($LASTEXITCODE -ne 0) {
+            $lines = Get-Content test-output.log
+            $tail = ($lines | Select-Object -Last 100) -join "`n"
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ("``````text`n" + $tail + "`n``````")
+            $hit = $lines | Select-String -Pattern "panicked|assertion|FAILED|error\[|exit code" | Select-Object -First 1
+            $msg = if ($hit) { "$hit" } else { "cargo test 失败（见 job summary）" }
+            Write-Host ("::error::" + ($msg -replace "`r?`n", " "))
+            exit 1
+          }
 
       - name: Package
         shell: pwsh
