@@ -40,7 +40,7 @@
 | 发布 exe | 179.6 MB | **21.4 MB**（22,478,848 字节） |
 | 发布 zip | 72.1 MB | **9.5 MB**（9,979,751 字节） |
 
-> 数据来自 `v0.3.0-cpui.1` 预发布产物（GitHub Actions `windows-latest` 构建）。
+> 数据来自 `v0.3.0` 发布产物（GitHub Actions `windows-latest` 构建）。
 
 精简版 ffmpeg 的构建思路（`scripts/build-ffmpeg-win.sh`，在 ubuntu-latest 上交叉编译为 `x86_64-w64-mingw32`）：
 
